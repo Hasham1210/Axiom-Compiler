@@ -1,4 +1,5 @@
 #include "lexer.cpp"
+#include "semantic.cpp"
 
 #include <fstream>
 #include <iostream>
@@ -48,9 +49,24 @@ string symbolOf(const Token& t) {
 string look() { return sym[pos]; }                       // the lookahead symbol
 
 // Prints the non-terminal's name when its function starts (builds the tree view).
+// Each rule also adds a node to the parse tree, which the semantic analyzer walks later.
+vector<Node> parseTree;
+vector<int>  openNodes;     // path from the root to the rule being parsed
+
+void addNode(const string& kind, const string& text) {
+    int id = (int)parseTree.size();
+    parseTree.push_back({kind, text, toks[pos].line, toks[pos].col, {}});
+    if (!openNodes.empty()) parseTree[openNodes.back()].kids.push_back(id);
+}
+
 struct Rule {
-    Rule(const char* name) { if (showTree) cout << string(depth * 2, ' ') << name << "\n"; depth++; }
-    ~Rule() { depth--; }
+    Rule(const char* name) {
+        if (showTree) cout << string(depth * 2, ' ') << name << "\n";
+        depth++;
+        addNode(name, "");
+        openNodes.push_back((int)parseTree.size() - 1);
+    }
+    ~Rule() { depth--; openNodes.pop_back(); }
 };
 
 // Describes the current token for error messages.
@@ -74,6 +90,7 @@ void match(const string& x) {
         fail(x == "ID" ? "a name" : x == "HEADER" ? "a library name like <iostream>" : "'" + x + "'");
     }
     if (showTree) cout << string(depth * 2, ' ') << (x == "ID" || x == "NUMBER" ? x + " " + toks[pos].lexeme : x) << "\n";
+    addNode(x, toks[pos].lexeme);
     pos++;
 }
 
@@ -515,6 +532,8 @@ bool parseProgram(const vector<Token>& tokens) {
     toks = tokens; pos = 0; depth = 0;
     sym.clear();
     syntaxErrors.clear();
+    parseTree.clear();
+    openNodes.clear();
     for (const Token& t : toks) sym.push_back(symbolOf(t));
     try {
         Program();
@@ -545,7 +564,9 @@ void analyze(const string& source) {
         for (const LexError& e : lexer.errors()) cout << "  line " << e.line << ", column " << e.col << ": " << e.message << "\n";
     }
     cout << "\nParse tree:\n";
-    parseProgram(tokens);
+    bool syntaxOk = parseProgram(tokens);
+    // static semantic analysis needs a correct tree, so it runs only after a clean parse
+    if (syntaxOk && !lexErrors) semanticCheck(parseTree);
     if (lexErrors)
         cout << "\n errrors in program \n";
 }

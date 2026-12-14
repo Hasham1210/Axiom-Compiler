@@ -1,0 +1,17 @@
+number func square(number n) [
+    chk (n > 0) [ return n * n;; ]
+]
+
+non mainClass() [
+    number x := 5;;
+    number x := 6;;
+    y := 3;;
+    word name := x;;
+    chk (x + 1) [ print(x);; ]
+    number r := square(1, 2);;
+    break;;
+    [ number inner := 1;; ]
+    print(inner);;
+    char c := 'ab';;
+    x := x / 0;;
+]

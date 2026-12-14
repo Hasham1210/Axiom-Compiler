@@ -1,0 +1,23 @@
+make Student [
+    word name;;
+    number marks;;
+];;
+
+number func total(number a, number b) [
+    return a + b;;
+]
+
+non mainClass() [
+    make Student s;;
+    s.name := "Ali";;
+    s.marks := total(40, 45);;
+    number x := 1;;
+    [
+        word x := "inner x hides outer x";;
+        print(x);;
+    ]
+    x +:= 2;;
+    begin for (number i := 0 ;; i < 3 ;; inc i)
+        print(s.name, i, x);;
+    endfor
+]
