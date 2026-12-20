@@ -178,6 +178,7 @@ Val Primary(); Val PrimaryTail(const Token& id); Val ParenBody();
 // An "| ε" alternative becomes an `if`: if the lookahead can start the rule, use it, else do nothing.
 // NEW: the lines that call a check (declareVar, checkAssign, ...) are the semantic actions.
 
+
 // Program → UseList ItemList
 void Program() { Rule r("Program"); UseList(); ItemList(); }
 

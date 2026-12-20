@@ -28,6 +28,7 @@ std::string ctx;                      // open breakable statements: 'L' = loop, 
 struct SwitchInfo { DataType type; std::set<std::string> seen; bool hasDefault = false, sawBreak = false, lastReturns = false; };
 std::vector<SwitchInfo> switchStack;
 
+// Resets all semantic information before starting a new compilation or analysis
 void resetSemantic() {
     table = SymbolTable();
     semErrors.clear();
@@ -44,8 +45,12 @@ void semError(const Token& at, const std::string& msg) { semError(at.line, at.co
 // (the parser throws on a syntax error, so scopes must close themselves while unwinding)
 struct ScopeGuard {
     bool on;
-    explicit ScopeGuard(bool enter = true) : on(enter) { if (on) table.enterScope(); }
-    ~ScopeGuard() { if (on) table.exitScope(); }
+    explicit ScopeGuard(bool enter = true) : on(enter) { 
+        if (on) table.enterScope(); 
+    }
+    ~ScopeGuard() {
+         if (on) table.exitScope(); 
+        }
 };
 struct Breakable {
     explicit Breakable(char kind) { ctx.push_back(kind); }
