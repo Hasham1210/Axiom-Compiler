@@ -1,9 +1,10 @@
-// Axiom Symbol Table - a hash table with chaining, used for scoping.
+// Axiom Symbol Table
 //
-// Every [ ] block gets its own BLOCK ID. A name is hashed to a bucket and the newest
-// entry is at the END of the chain, so a lookup (searching from the end) always finds
-// the innermost declaration. When a block closes, its entries leave the hash table,
-// but they stay in `all` so the complete table can be printed afterwards.
+// One chained hash table per scope (block), kept on a stack - the same idea as a
+// "scope stack". Every block has a BLOCK ID (0 = global). Looking a name up starts in the
+// innermost scope and moves outwards, so an inner declaration hides an outer one.
+// When a block closes its hash table is dropped, but its symbols stay in `all`
+// so the full table can be printed at the end.
 #pragma once
 #include <cstdio>
 #include <deque>
@@ -12,7 +13,7 @@
 #include <vector>
 
 // A data type. base = number, dottednumber, char, flag, word, non, vector, align, pair,
-// join, array, struct. Used only inside the checker: "null", "list" and "?" (already wrong).
+// join, array, struct. Used only by the checker: "null", "list" and "?" (already an error).
 struct DataType {
     std::string base = "?";
     std::string name;             // struct name
@@ -29,7 +30,7 @@ struct DataType {
             for (size_t i = 0; i < args.size(); i++) s += (i ? ", " : "") + args[i].str();
             return s + ")";
         }
-        if (args.empty())     return base;
+        if (args.empty()) return base;
         std::string s = base + "<";
         for (size_t i = 0; i < args.size(); i++) s += (i ? ", " : "") + args[i].str();
         return s + ">";
@@ -47,59 +48,63 @@ struct Symbol {
     std::vector<std::pair<std::string, DataType>> fields;      // structs
 };
 
-class SymbolTable {
+// Chained hash table: hash(name) picks a bucket, collisions are kept in that bucket's list.
+class HashTable {
     static const size_t SIZE = 101;
-    std::vector<Symbol*> bucket[SIZE];
-    std::deque<Symbol>   all;                       // every symbol ever declared
-    std::vector<int>     open{0};                   // stack of open block IDs (0 = global)
-    std::vector<int>     parent{-1};                // parent[block] = enclosing block
-    std::vector<std::vector<Symbol*>> inBlock{{}};  // symbols declared in each block
-
+    std::vector<std::vector<Symbol*>> bucket = std::vector<std::vector<Symbol*>>(SIZE);
     static size_t hash(const std::string& s) {
         size_t h = 0;
         for (unsigned char c : s) h = (h * 31 + c) % SIZE;
         return h;
     }
+public:
+    Symbol* search(const std::string& name) const {
+        for (Symbol* s : bucket[hash(name)]) if (s->name == name) return s;
+        return nullptr;
+    }
+    bool insert(Symbol* s) {                       // false if the name is already in this table
+        if (search(s->name)) return false;
+        bucket[hash(s->name)].push_back(s);
+        return true;
+    }
+};
+
+class SymbolTable {
+    std::deque<Symbol>    all;                     // every symbol ever declared (stable addresses)
+    std::vector<HashTable> scopes{1};              // the scope stack; scopes[0] is the global scope
+    std::vector<int>      open{0};                 // block IDs of the open scopes
+    std::vector<int>      parent{-1};              // parent[block] = enclosing block
 
 public:
     int currentBlock() const { return open.back(); }
 
-    void enterBlock() {
+    void enterScope() {
         parent.push_back(open.back());
-        inBlock.push_back({});
         open.push_back((int)parent.size() - 1);
+        scopes.emplace_back();
     }
-
-    void exitBlock() {
-        std::vector<Symbol*>& mine = inBlock[open.back()];
-        for (auto it = mine.rbegin(); it != mine.rend(); ++it) bucket[hash((*it)->name)].pop_back();
-        open.pop_back();
-    }
+    void exitScope() { scopes.pop_back(); open.pop_back(); }
 
     // Innermost visible declaration of `name`, or nullptr.
-    Symbol* lookup(const std::string& name) {
-        std::vector<Symbol*>& chain = bucket[hash(name)];
-        for (auto it = chain.rbegin(); it != chain.rend(); ++it)
-            if ((*it)->name == name) return *it;
+    Symbol* find(const std::string& name) const {
+        for (size_t i = scopes.size(); i-- > 0;)
+            if (Symbol* s = scopes[i].search(name)) return s;
         return nullptr;
     }
 
-    // Adds a symbol to the current block. Returns nullptr if the block already has that name.
-    Symbol* insert(Symbol s) {
-        Symbol* old = lookup(s.name);
-        if (old && old->block == currentBlock()) return nullptr;
+    // Adds a symbol to the current scope. Returns nullptr if the scope already has that name.
+    Symbol* declare(Symbol s) {
+        if (scopes.back().search(s.name)) return nullptr;
         s.block = currentBlock();
         all.push_back(std::move(s));
-        Symbol* p = &all.back();
-        bucket[hash(p->name)].push_back(p);
-        inBlock[p->block].push_back(p);
-        return p;
+        scopes.back().insert(&all.back());
+        return &all.back();
     }
 
     void print() const {
         static const char* kinds[] = {"variable", "parameter", "function", "struct", "field"};
-        std::printf("\nSymbol table:\n%-6s %-7s %-14s %-10s %-26s %s\n", "BLOCK", "PARENT", "NAME", "KIND", "TYPE", "LINE:COL");
-        std::printf("--------------------------------------------------------------------------\n");
+        std::printf("\nSymbol table:\n%-6s %-7s %-14s %-10s %-30s %s\n", "BLOCK", "PARENT", "NAME", "KIND", "TYPE", "LINE:COL");
+        std::printf("--------------------------------------------------------------------------------\n");
         for (const Symbol& s : all) {
             std::string type = s.kind == Kind::STRUCT ? "make" : s.type.str();
             if (s.kind == Kind::FUNCTION) {
@@ -108,7 +113,7 @@ public:
                 type = p + ") -> " + type;
             }
             std::string par = parent[s.block] < 0 ? "-" : std::to_string(parent[s.block]);
-            std::printf("%-6d %-7s %-14s %-10s %-26s %d:%d\n", s.block, par.c_str(), s.name.c_str(),
+            std::printf("%-6d %-7s %-14s %-10s %-30s %d:%d\n", s.block, par.c_str(), s.name.c_str(),
                         kinds[(int)s.kind], type.c_str(), s.line, s.col);
         }
     }

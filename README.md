@@ -43,6 +43,7 @@ This repository contains the **front end of an Axiom compiler**:
 |---|---|---|
 | **Lexical analysis** | Turns source text into tokens | Table-driven **DFAs** with longest-match (maximal munch) |
 | **Syntax analysis** | Checks the tokens against the grammar | **LL(1)** grammar, hand-written **recursive-descent** parser |
+| **Static semantic analysis** | Scoping, declared-before-use, type checking, function calls, `return`, `break`/`continue` | Checks run **inside the parser** (one pass); **symbol table** = a chained hash table per scope, with block IDs |
 
 Both phases keep going after an error, so **one run reports every lexical and syntax error** instead of stopping at the first.
 
@@ -410,9 +411,9 @@ Lowest to highest. Each level is its own non-terminal, so tighter operators grou
 
 Assignment (`:=`, `+:=`, …), `inc` and `dec` are **statements**, not expressions. There is no dangling-`else` problem because the body of `chk` is always a `[ ]` block.
 
-### What the parser does *not* check
+### Semantic analysis
 
-Type checking, declared-before-use, exactly one `mainClass`, and `break`/`continue` only inside loops belong to **semantic analysis**, which is the next phase.
+Type checking, declared-before-use, exactly one `mainClass`, `break`/`continue` only inside loops, and function calls and `return` are checked by the **static semantic analysis** that runs while the parser parses. The marked lines in `parser.cpp` (`declareVar`, `checkAssign`, `callCheck`, ...) are the semantic actions; `semantic.cpp` holds the checks and `symboltable.hpp` the symbol table. The symbol table is printed after every run: `BLOCK | PARENT | NAME | KIND | TYPE | LINE:COL`.
 
 ---
 
@@ -492,6 +493,7 @@ The design documents behind the code:
 - [x] Lexical analysis (DFAs)
 - [x] Syntax analysis (LL(1) recursive descent)
 - [x] Multi-error reporting
+- [x] Static semantic analysis (symbol table + type checking, see `semantic.cpp` and `symboltable.hpp`)
 
 
 

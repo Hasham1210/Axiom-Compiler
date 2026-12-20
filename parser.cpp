@@ -1,5 +1,5 @@
 #include "lexer.cpp"
-#include "semantic.cpp"
+#include "semantic.cpp"   // symbol table + semantic checks
 
 #include <fstream>
 #include <iostream>
@@ -49,24 +49,9 @@ string symbolOf(const Token& t) {
 string look() { return sym[pos]; }                       // the lookahead symbol
 
 // Prints the non-terminal's name when its function starts (builds the tree view).
-// Each rule also adds a node to the parse tree, which the semantic analyzer walks later.
-vector<Node> parseTree;
-vector<int>  openNodes;     // path from the root to the rule being parsed
-
-void addNode(const string& kind, const string& text) {
-    int id = (int)parseTree.size();
-    parseTree.push_back({kind, text, toks[pos].line, toks[pos].col, {}});
-    if (!openNodes.empty()) parseTree[openNodes.back()].kids.push_back(id);
-}
-
 struct Rule {
-    Rule(const char* name) {
-        if (showTree) cout << string(depth * 2, ' ') << name << "\n";
-        depth++;
-        addNode(name, "");
-        openNodes.push_back((int)parseTree.size() - 1);
-    }
-    ~Rule() { depth--; openNodes.pop_back(); }
+    Rule(const char* name) { if (showTree) cout << string(depth * 2, ' ') << name << "\n"; depth++; }
+    ~Rule() { depth--; }
 };
 
 // Describes the current token for error messages.
@@ -90,7 +75,6 @@ void match(const string& x) {
         fail(x == "ID" ? "a name" : x == "HEADER" ? "a library name like <iostream>" : "'" + x + "'");
     }
     if (showTree) cout << string(depth * 2, ' ') << (x == "ID" || x == "NUMBER" ? x + " " + toks[pos].lexeme : x) << "\n";
-    addNode(x, toks[pos].lexeme);
     pos++;
 }
 
@@ -175,20 +159,24 @@ void syncItem(size_t start) {
 }
 
 // Forward declarations (the rules call each other).
-void Program(); void UseList(); void UseDecl(); void ItemList(); void Item(); void ItemTail(); void StructDecl();
-void FieldList(); void Params(); void ParamsTail(); void Param(); void Type(); void TypeTail(); void Block();
-void StmtList(); void Stmt(); void VarDecl(); void VarTail(); void IdStmt(); void IdTail(); void Access();
-void IdEnd(); void AssignOp(); void PrintStmt(); void InputStmt(); void IfStmt(); void ElsePart(); void ElseBody();
-void SwitchStmt(); void CaseList(); void CaseClause(); void LoopStmt(); void LoopKind(); void ForInit();
-void ForCond(); void ForStep(); void TryStmt(); void ReturnStmt(); void ReturnVal(); void Args(); void ArgsTail();
-void Expr(); void TernaryOpt(); void OrExpr(); void OrRest(); void AndExpr(); void AndRest(); void BitExpr();
-void BitRest(); void BitOp(); void EqExpr(); void EqRest(); void RelExpr(); void RelRest(); void RelOp();
-void AddExpr(); void AddRest(); void AddOp(); void MulExpr(); void MulRest(); void MulOp(); void Unary();
-void Primary(); void PrimaryTail(); void ParenBody();
+// Rules that carry meaning return it: a type, a Val (type of an expression), or "does this always return?".
+void Program(); void UseList(); void UseDecl(); void ItemList(); void Item(); void ItemTail(const DataType& ret); void StructDecl();
+void FieldList(vector<pair<string, DataType>>& fields); void Params(vector<ParamInfo>& out); void ParamsTail(vector<ParamInfo>& out); void Param(vector<ParamInfo>& out);
+DataType Type(); void TypeTail(vector<DataType>& out); bool Block(bool newScope = true);
+bool StmtList(); bool Stmt(); void VarDecl(); DataType VarTail(DataType t, const Token& id); void IdStmt(); void IdTail(const Token& id);
+DataType Access(DataType t); void IdEnd(const DataType& target); void AssignOp(); void PrintStmt(); void InputStmt();
+bool IfStmt(); bool ElsePart(bool thenReturns); bool ElseBody(); bool SwitchStmt(); void CaseList(); void CaseClause();
+void LoopStmt(); void LoopKind(); void ForInit(); void ForCond(); void ForStep(); bool TryStmt(); void ReturnStmt(); void ReturnVal(const Token& at);
+void Args(vector<Val>& out); void ArgsTail(vector<Val>& out);
+Val Expr(); Val TernaryOpt(Val c); Val OrExpr(); Val OrRest(Val l); Val AndExpr(); Val AndRest(Val l); Val BitExpr();
+Val BitRest(Val l); void BitOp(); Val EqExpr(); Val EqRest(Val l); Val RelExpr(); Val RelRest(Val l); void RelOp();
+Val AddExpr(); Val AddRest(Val l); void AddOp(); Val MulExpr(); Val MulRest(Val l); void MulOp(); Val Unary();
+Val Primary(); Val PrimaryTail(const Token& id); Val ParenBody();
 
 // ================================================================ THE GRAMMAR RULES
 // Each function below is one rule of the grammar. The rule is written above it.
 // An "| ε" alternative becomes an `if`: if the lookahead can start the rule, use it, else do nothing.
+// NEW: the lines that call a check (declareVar, checkAssign, ...) are the semantic actions.
 
 // Program → UseList ItemList
 void Program() { Rule r("Program"); UseList(); ItemList(); }
@@ -228,30 +216,74 @@ void ItemList() {
 }
 
 // Item → Type ItemTail | StructDecl
-void Item() { Rule r("Item"); if (isType()) { Type(); ItemTail(); } else StructDecl(); }
+void Item() { Rule r("Item"); if (isType()) { DataType ret = Type(); ItemTail(ret); } else StructDecl(); }
 
 // ItemTail → func ID ( Params ) Block | mainClass ( ) Block
-void ItemTail() {
+// SEMANTIC: the function is put in the global scope, then its parameters and body share one new scope.
+void ItemTail(const DataType& ret) {
     Rule r("ItemTail");
-    if (look() == "func") { match("func"); match("ID"); match("("); Params(); match(")"); Block(); }
-    else if (look() == "mainClass") { match("mainClass"); match("("); match(")"); Block(); }
-    else fail("'func' or 'mainClass'");
+    vector<ParamInfo> ps;
+    Token name = toks[pos];
+    bool isMain = look() == "mainClass";
+    if (look() == "func") {
+        match("func"); name = toks[pos]; match("ID");
+        try { match("("); Params(ps); match(")"); }
+        catch (const SyntaxError&) { declareFunction(name, ret, ps); throw; }   // still declare it, so calls to it are not "undeclared"
+        declareFunction(name, ret, ps);
+    } else if (isMain) {
+        match("mainClass"); match("("); match(")");
+        if (++mainCount > 1) semError(name, "a program can have only one 'mainClass'");
+        else declareFunction(name, ret, ps);
+    } else fail("'func' or 'mainClass'");
+
+    bool alwaysReturns;
+    {
+        FunctionFrame frame(ret, isMain, ps);
+        alwaysReturns = Block(false);               // the body uses the function's scope
+    }
+    if (!isMain && ret.base != "non" && !alwaysReturns)
+        semError(name, "function '" + name.lexeme + "' does not return a value on every path");
 }
 
 // StructDecl → make ID [ FieldList ] ;;
-void StructDecl() { Rule r("StructDecl"); match("make"); match("ID"); match("["); FieldList(); match("]"); match(";;"); }
+void StructDecl() {
+    Rule r("StructDecl");
+    match("make");
+    Token name = toks[pos]; match("ID");
+    Symbol* s = declareName(name.lexeme, name.line, name.col, Kind::STRUCT, T("struct"));
+    vector<pair<string, DataType>> unused;
+    vector<pair<string, DataType>>& fields = s ? s->fields : unused;
+    if (s) s->type.name = s->name;
+    match("[");
+    { ScopeGuard g; FieldList(fields); }
+    match("]"); match(";;");
+}
 
 // FieldList → Type ID ;; FieldList | ε
-void FieldList() { Rule r("FieldList"); if (isType()) { Type(); match("ID"); match(";;"); FieldList(); } }
+void FieldList(vector<pair<string, DataType>>& fields) {
+    Rule r("FieldList");
+    if (isType()) {
+        DataType t = Type();
+        Token id = toks[pos]; match("ID");
+        if (declareVar(id, t, Kind::FIELD)) fields.push_back({id.lexeme, t});
+        match(";;");
+        FieldList(fields);
+    }
+}
 
 // Params → Param ParamsTail | ε
-void Params() { Rule r("Params"); if (isType()) { Param(); ParamsTail(); } }
+void Params(vector<ParamInfo>& out) { Rule r("Params"); if (isType()) { Param(out); ParamsTail(out); } }
 
 // ParamsTail → , Param ParamsTail | ε
-void ParamsTail() { Rule r("ParamsTail"); if (look() == ",") { match(","); Param(); ParamsTail(); } }
+void ParamsTail(vector<ParamInfo>& out) { Rule r("ParamsTail"); if (look() == ",") { match(","); Param(out); ParamsTail(out); } }
 
 // Param → Type ID
-void Param() { Rule r("Param"); Type(); match("ID"); }
+void Param(vector<ParamInfo>& out) {
+    Rule r("Param");
+    DataType t = Type();
+    Token id = toks[pos]; match("ID");
+    out.push_back({t, id.lexeme, id.line, id.col});
+}
 
 // closing '>' of a type; a '>>' token is split in two so vector<vector<number>> works
 void closeAngle() {
@@ -261,98 +293,149 @@ void closeAngle() {
 
 // Type → number | dottednumber | char | flag | word | non | vector < Type > | align < Type >
 //      | pair < Type , Type > | join < Type TypeTail >
-void Type() {
+// SEMANTIC: returns the type that was parsed.
+DataType Type() {
     Rule r("Type");
     string t = look();
+    Token at = toks[pos];
+    DataType d = T(t);
     if (isOneOf(t, {"number","dottednumber","char","flag","word","non"})) match(t);
-    else if (t == "vector" || t == "align") { match(t); match("<"); Type(); closeAngle(); }
-    else if (t == "pair") { match("pair"); match("<"); Type(); match(","); Type(); closeAngle(); }
-    else if (t == "join") { match("join"); match("<"); Type(); TypeTail(); closeAngle(); }
+    else if (t == "vector" || t == "align") { match(t); match("<"); d.args.push_back(Type()); closeAngle(); }
+    else if (t == "pair") { match("pair"); match("<"); d.args.push_back(Type()); match(","); d.args.push_back(Type()); closeAngle(); }
+    else if (t == "join") { match("join"); match("<"); d.args.push_back(Type()); TypeTail(d.args); closeAngle(); }
     else fail("a type");
+    for (const DataType& a : d.args) if (a.base == "non") semError(at, "'non' cannot be an element type");
+    return d;
 }
 
 // TypeTail → , Type TypeTail | ε
-void TypeTail() { Rule r("TypeTail"); if (look() == ",") { match(","); Type(); TypeTail(); } }
+void TypeTail(vector<DataType>& out) { Rule r("TypeTail"); if (look() == ",") { match(","); out.push_back(Type()); TypeTail(out); } }
 
 // Block → [ StmtList ]
-void Block() { Rule r("Block"); match("["); StmtList(); match("]"); }
+// SEMANTIC: a block opens a new scope (a function body does not: it shares the scope of its parameters).
+// Returns true if every path through the block ends in a 'return'.
+bool Block(bool newScope) {
+    Rule r("Block");
+    match("[");
+    ScopeGuard g(newScope);
+    bool returns = StmtList();
+    match("]");
+    return returns;
+}
 
 // StmtList → Stmt StmtList | ε
 // (recovery: a broken statement is recorded, then we skip to the end of it and go on with the next one)
-void StmtList() {
+bool StmtList() {
     Rule r("StmtList");
     if (isType() || isOneOf(look(), {"make","ID","chk","choose","begin","try","return","print","input","inc","dec","break","continue","["})) {
         size_t start = pos;
-        try { Stmt(); }
+        bool returns = false;
+        try { returns = Stmt(); }
         catch (const SyntaxError& e) {
             record(e);
             syncStmt(start, e.msg);
         }
-        StmtList();
+        bool rest = StmtList();
+        return returns || rest;
     }
     else if (look() == "otherwise" && !syntaxErrors.empty()) {
         // recovery only: the 'chk' before this 'otherwise' was broken, so skip the leftover keyword
         pos++;
-        StmtList();
+        return StmtList();
     }
+    return false;
 }
 
 // Stmt → VarDecl | IdStmt | IfStmt | SwitchStmt | LoopStmt | TryStmt | ReturnStmt | PrintStmt | InputStmt
 //      | inc ID ;; | dec ID ;; | break ;; | continue ;; | Block
-void Stmt() {
+// Returns true if this statement always returns.
+bool Stmt() {
     Rule r("Stmt");
     string t = look();
+    Token at = toks[pos];
     if (isType() || t == "make") VarDecl();
     else if (t == "ID")       IdStmt();
-    else if (t == "chk")      IfStmt();
-    else if (t == "choose")   SwitchStmt();
+    else if (t == "chk")      return IfStmt();
+    else if (t == "choose")   return SwitchStmt();
     else if (t == "begin")    LoopStmt();
-    else if (t == "try")      TryStmt();
-    else if (t == "return")   ReturnStmt();
+    else if (t == "try")      return TryStmt();
+    else if (t == "return")   { ReturnStmt(); return true; }
     else if (t == "print")    PrintStmt();
     else if (t == "input")    InputStmt();
-    else if (t == "inc" || t == "dec") { match(t); match("ID"); match(";;"); }
-    else if (t == "break" || t == "continue") { match(t); match(";;"); }
-    else if (t == "[")        Block();
+    else if (t == "inc" || t == "dec") { match(t); Token id = toks[pos]; match("ID"); checkStep(at, variableType(id)); match(";;"); }
+    else if (t == "break")    { match(t); checkBreak(at); match(";;"); }
+    else if (t == "continue") { match(t); checkContinue(at); match(";;"); }
+    else if (t == "[")        return Block();
     else fail("a statement");
+    return false;
 }
 
 // VarDecl → Type ID VarTail ;; | make ID ID ;;
+// SEMANTIC: the name goes into the symbol table AFTER its value is checked (so  number x := x;;  is an error),
+// but also when the value has a syntax error (so the name is not reported as "undeclared" later).
 void VarDecl() {
     Rule r("VarDecl");
-    if (look() == "make") { match("make"); match("ID"); match("ID"); match(";;"); }
-    else { Type(); match("ID"); VarTail(); match(";;"); }
+    if (look() == "make") {
+        match("make");
+        Token sname = toks[pos]; match("ID");
+        DataType t = structType(sname);
+        Token id = toks[pos]; match("ID");
+        declareVar(id, t);
+        match(";;");
+    } else {
+        DataType t = Type();
+        Token id = toks[pos]; match("ID");
+        try { t = VarTail(t, id); }
+        catch (const SyntaxError&) { declareVar(id, t); throw; }
+        declareVar(id, t);
+        match(";;");
+    }
 }
 
 // VarTail → := Expr | ( Expr ) | ε          (a value, or the size of an array)
-void VarTail() {
+// SEMANTIC: returns the final type of the variable (an array if a size was given).
+DataType VarTail(DataType t, const Token& id) {
     Rule r("VarTail");
-    if (look() == ":=") { match(":="); Expr(); }
-    else if (look() == "(") { match("("); Expr(); match(")"); }
+    if (look() == ":=") { Token op = toks[pos]; match(":="); Val v = Expr(); checkAssign(op, t, v); }
+    else if (look() == "(") {
+        match("("); Val size = Expr(); match(")");
+        checkSize(id, size);
+        if (t.base != "vector") { DataType a = T("array"); a.args.push_back(t); t = a; }
+    }
+    return t;
 }
 
 // IdStmt → ID IdTail
-void IdStmt() { Rule r("IdStmt"); match("ID"); IdTail(); }
+void IdStmt() { Rule r("IdStmt"); Token id = toks[pos]; match("ID"); IdTail(id); }
 
 // IdTail → ( Args ) ;; | Access IdEnd ;;
-void IdTail() {
+void IdTail(const Token& id) {
     Rule r("IdTail");
-    if (look() == "(") { match("("); Args(); match(")"); match(";;"); }
-    else { Access(); IdEnd(); match(";;"); }
+    if (look() == "(") { match("("); vector<Val> a; Args(a); match(")"); callCheck(id, a); match(";;"); }
+    else { DataType t = Access(variableType(id)); IdEnd(t); match(";;"); }
 }
 
 // Access → { Expr } Access | . ID Access | ε          (array element or struct field)
-void Access() {
+// SEMANTIC: takes the type of what is being accessed and returns the type of the element / field.
+DataType Access(DataType t) {
     Rule r("Access");
-    if (look() == "{") { match("{"); Expr(); match("}"); Access(); }
-    else if (look() == ".") { match("."); match("ID"); Access(); }
+    if (look() == "{") {
+        Token b = toks[pos]; match("{"); Val i = Expr(); match("}");
+        return Access(indexType(b, t, i.t));
+    }
+    if (look() == ".") {
+        match("."); Token f = toks[pos]; match("ID");
+        return Access(fieldType(f, t));
+    }
+    return t;
 }
 
 // IdEnd → AssignOp Expr | inc | dec
-void IdEnd() {
+void IdEnd(const DataType& target) {
     Rule r("IdEnd");
-    if (look() == "inc" || look() == "dec") match(look());
-    else if (isAssignOp()) { AssignOp(); Expr(); }
+    Token op = toks[pos];
+    if (look() == "inc" || look() == "dec") { match(look()); checkStep(op, target); }
+    else if (isAssignOp()) { AssignOp(); Val v = Expr(); checkAssign(op, target, v); }
     else fail("':=', '+:=', 'inc' or 'dec'");
 }
 
@@ -360,27 +443,52 @@ void IdEnd() {
 void AssignOp() { Rule r("AssignOp"); match(look()); }
 
 // PrintStmt → print ( Args ) ;;
-void PrintStmt() { Rule r("PrintStmt"); match("print"); match("("); Args(); match(")"); match(";;"); }
+void PrintStmt() { Rule r("PrintStmt"); Token at = toks[pos]; match("print"); match("("); vector<Val> a; Args(a); match(")"); checkPrint(at, a); match(";;"); }
 
 // InputStmt → input ( ID ) ;;
-void InputStmt() { Rule r("InputStmt"); match("input"); match("("); match("ID"); match(")"); match(";;"); }
+void InputStmt() { Rule r("InputStmt"); match("input"); match("("); Token id = toks[pos]; match("ID"); checkInput(id); match(")"); match(";;"); }
 
 // IfStmt → chk ( Expr ) Block ElsePart
-void IfStmt() { Rule r("IfStmt"); match("chk"); match("("); Expr(); match(")"); Block(); ElsePart(); }
+// Returns true if BOTH branches always return.
+bool IfStmt() {
+    Rule r("IfStmt");
+    match("chk"); match("(");
+    Token at = toks[pos]; Val c = Expr(); checkCondition(at, c.t, "chk");
+    match(")");
+    bool thenReturns = Block();
+    return ElsePart(thenReturns);
+}
 
 // ElsePart → otherwise ElseBody | ε
-void ElsePart() { Rule r("ElsePart"); if (look() == "otherwise") { match("otherwise"); ElseBody(); } }
+bool ElsePart(bool thenReturns) {
+    Rule r("ElsePart");
+    if (look() == "otherwise") { match("otherwise"); bool e = ElseBody(); return thenReturns && e; }
+    return false;
+}
 
 // ElseBody → Block | IfStmt          (otherwise chk ... is an else-if)
-void ElseBody() {
+bool ElseBody() {
     Rule r("ElseBody");
-    if (look() == "[") Block();
-    else if (look() == "chk") IfStmt();
-    else fail("'[' or 'chk'");
+    if (look() == "[") return Block();
+    if (look() == "chk") return IfStmt();
+    fail("'[' or 'chk'");
 }
 
 // SwitchStmt → choose ( Expr ) [ CaseList ]
-void SwitchStmt() { Rule r("SwitchStmt"); match("choose"); match("("); Expr(); match(")"); match("["); CaseList(); match("]"); }
+// Returns true if it has a 'default', no 'break', and the last clause returns (clauses fall through).
+bool SwitchStmt() {
+    Rule r("SwitchStmt");
+    match("choose"); match("(");
+    Token at = toks[pos]; Val e = Expr();
+    DataType t = switchType(at, e.t);
+    match(")"); match("[");
+    ScopeGuard g;
+    SwitchFrame frame(t);
+    CaseList();
+    match("]");
+    const SwitchInfo& s = switchStack.back();
+    return s.hasDefault && !s.sawBreak && s.lastReturns;
+}
 
 // CaseList → CaseClause CaseList | ε
 void CaseList() { Rule r("CaseList"); if (look() == "case" || look() == "default") { CaseClause(); CaseList(); } }
@@ -388,8 +496,15 @@ void CaseList() { Rule r("CaseList"); if (look() == "case" || look() == "default
 // CaseClause → case Expr : StmtList | default : StmtList
 void CaseClause() {
     Rule r("CaseClause");
-    if (look() == "case") { match("case"); Expr(); match(":"); StmtList(); }
-    else { match("default"); match(":"); StmtList(); }
+    size_t sw = switchStack.size() - 1;                 // index, because nested switches grow the stack
+    Token at = toks[pos];
+    if (look() == "case") {
+        match("case"); Val v = Expr(); checkCase(at, sw, v); match(":");
+    } else {
+        match("default"); match(":"); checkDefault(at, sw);
+    }
+    bool returns = StmtList();
+    switchStack[sw].lastReturns = returns;
 }
 
 // LoopStmt → begin LoopKind
@@ -402,127 +517,163 @@ void skipHeaderPart() {
 }
 
 // LoopKind → for ( ForInit ;; ForCond ;; ForStep ) StmtList endfor | while ( Expr ) StmtList endwhile
+// SEMANTIC: the whole loop (header + body) is one scope, so  number i  lives only inside the loop.
 void LoopKind() {
     Rule r("LoopKind");
     if (look() == "for") {
         match("for"); match("(");
+        ScopeGuard g;
         try { ForInit(); } catch (const SyntaxError& e) { record(e); skipHeaderPart(); }
         match(";;");
         try { ForCond(); } catch (const SyntaxError& e) { record(e); skipHeaderPart(); }
         match(";;");
         try { ForStep(); } catch (const SyntaxError& e) { record(e); skipHeaderPart(); }
         match(")");
-        StmtList(); match("endfor");
+        { Breakable loop('L'); StmtList(); }
+        match("endfor");
     } else if (look() == "while") {
         match("while"); match("(");
-        try { Expr(); } catch (const SyntaxError& e) { record(e); skipHeaderPart(); }
-        match(")"); StmtList(); match("endwhile");
+        ScopeGuard g;
+        try { Token at = toks[pos]; Val c = Expr(); checkCondition(at, c.t, "while"); }
+        catch (const SyntaxError& e) { record(e); skipHeaderPart(); }
+        match(")");
+        { Breakable loop('L'); StmtList(); }
+        match("endwhile");
     } else fail("'for' or 'while'");
 }
 
 // ForInit → Type ID := Expr | ID := Expr | ε
 void ForInit() {
     Rule r("ForInit");
-    if (isType()) { Type(); match("ID"); match(":="); Expr(); }
-    else if (look() == "ID") { match("ID"); match(":="); Expr(); }
+    if (isType()) {
+        DataType t = Type();
+        Token id = toks[pos]; match("ID");
+        try { Token op = toks[pos]; match(":="); Val v = Expr(); checkAssign(op, t, v); }
+        catch (const SyntaxError&) { declareVar(id, t); throw; }
+        declareVar(id, t);
+    }
+    else if (look() == "ID") {
+        Token id = toks[pos]; match("ID");
+        Token op = toks[pos]; match(":="); Val v = Expr();
+        checkAssign(op, variableType(id), v);
+    }
 }
 
 // ForCond → Expr | ε
-void ForCond() { Rule r("ForCond"); if (isExprStart()) Expr(); }
+void ForCond() { Rule r("ForCond"); if (isExprStart()) { Token at = toks[pos]; Val c = Expr(); checkCondition(at, c.t, "for"); } }
 
 // ForStep → inc ID | dec ID | ID IdEnd | ε
 void ForStep() {
     Rule r("ForStep");
-    if (look() == "inc" || look() == "dec") { match(look()); match("ID"); }
-    else if (look() == "ID") { match("ID"); IdEnd(); }
+    if (look() == "inc" || look() == "dec") { Token op = toks[pos]; match(look()); Token id = toks[pos]; match("ID"); checkStep(op, variableType(id)); }
+    else if (look() == "ID") { Token id = toks[pos]; match("ID"); IdEnd(variableType(id)); }
 }
 
 // TryStmt → try Block catch Block
-void TryStmt() { Rule r("TryStmt"); match("try"); Block(); match("catch"); Block(); }
+bool TryStmt() { Rule r("TryStmt"); match("try"); bool a = Block(); match("catch"); bool b = Block(); return a && b; }
 
 // ReturnStmt → return ReturnVal ;;
-void ReturnStmt() { Rule r("ReturnStmt"); match("return"); ReturnVal(); match(";;"); }
+void ReturnStmt() { Rule r("ReturnStmt"); Token at = toks[pos]; match("return"); ReturnVal(at); match(";;"); }
 
 // ReturnVal → Expr | ε
-void ReturnVal() { Rule r("ReturnVal"); if (isExprStart()) Expr(); }
+void ReturnVal(const Token& at) {
+    Rule r("ReturnVal");
+    if (isExprStart()) { Val v = Expr(); checkReturn(at, &v.t); }
+    else checkReturn(at, nullptr);
+}
 
 // Args → Expr ArgsTail | ε
-void Args() { Rule r("Args"); if (isExprStart()) { Expr(); ArgsTail(); } }
+void Args(vector<Val>& out) { Rule r("Args"); if (isExprStart()) { out.push_back(Expr()); ArgsTail(out); } }
 
 // ArgsTail → , Expr ArgsTail | ε
-void ArgsTail() { Rule r("ArgsTail"); if (look() == ",") { match(","); Expr(); ArgsTail(); } }
+void ArgsTail(vector<Val>& out) { Rule r("ArgsTail"); if (look() == ",") { match(","); out.push_back(Expr()); ArgsTail(out); } }
 
 // ---------------------------------------------------------------- expressions
 // One rule per precedence level: lowest first (?: , or, and, bit, chkEqual, relational, + -, * /, unary).
 // The "...Rest" rules repeat the operator, which makes the operators left-associative.
+// SEMANTIC: every rule returns a Val (the type of the expression); a "...Rest" rule receives the type
+// of everything to its left, combines it with the next operand, and passes the result on.
 
 // Expr → OrExpr TernaryOpt
-void Expr() { Rule r("Expr"); OrExpr(); TernaryOpt(); }
+Val Expr() { Rule r("Expr"); Val v = OrExpr(); return TernaryOpt(v); }
 
 // TernaryOpt → ? Expr : Expr | ε
-void TernaryOpt() { Rule r("TernaryOpt"); if (look() == "?") { match("?"); Expr(); match(":"); Expr(); } }
+Val TernaryOpt(Val c) {
+    Rule r("TernaryOpt");
+    if (look() == "?") { Token q = toks[pos]; match("?"); Val a = Expr(); match(":"); Val b = Expr(); return ternaryType(q, c, a, b); }
+    return c;
+}
 
 // OrExpr → AndExpr OrRest        OrRest → or AndExpr OrRest | ε
-void OrExpr() { Rule r("OrExpr"); AndExpr(); OrRest(); }
-void OrRest() { Rule r("OrRest"); if (look() == "or") { match("or"); AndExpr(); OrRest(); } }
+Val OrExpr() { Rule r("OrExpr"); Val v = AndExpr(); return OrRest(v); }
+Val OrRest(Val l) { Rule r("OrRest"); if (look() == "or") { Token op = toks[pos]; match("or"); Val x = AndExpr(); return OrRest(binaryOp(op, l, x)); } return l; }
 
 // AndExpr → BitExpr AndRest      AndRest → and BitExpr AndRest | ε
-void AndExpr() { Rule r("AndExpr"); BitExpr(); AndRest(); }
-void AndRest() { Rule r("AndRest"); if (look() == "and") { match("and"); BitExpr(); AndRest(); } }
+Val AndExpr() { Rule r("AndExpr"); Val v = BitExpr(); return AndRest(v); }
+Val AndRest(Val l) { Rule r("AndRest"); if (look() == "and") { Token op = toks[pos]; match("and"); Val x = BitExpr(); return AndRest(binaryOp(op, l, x)); } return l; }
 
 // BitExpr → EqExpr BitRest       BitRest → BitOp EqExpr BitRest | ε       BitOp → & | ^ | << | >>
-void BitExpr() { Rule r("BitExpr"); EqExpr(); BitRest(); }
-void BitRest() { Rule r("BitRest"); if (isOneOf(look(), {"&","^","<<",">>"})) { BitOp(); EqExpr(); BitRest(); } }
+Val BitExpr() { Rule r("BitExpr"); Val v = EqExpr(); return BitRest(v); }
+Val BitRest(Val l) { Rule r("BitRest"); if (isOneOf(look(), {"&","^","<<",">>"})) { Token op = toks[pos]; BitOp(); Val x = EqExpr(); return BitRest(binaryOp(op, l, x)); } return l; }
 void BitOp()   { Rule r("BitOp"); match(look()); }
 
 // EqExpr → RelExpr EqRest        EqRest → chkEqual RelExpr EqRest | ε
-void EqExpr() { Rule r("EqExpr"); RelExpr(); EqRest(); }
-void EqRest() { Rule r("EqRest"); if (look() == "chkEqual") { match("chkEqual"); RelExpr(); EqRest(); } }
+Val EqExpr() { Rule r("EqExpr"); Val v = RelExpr(); return EqRest(v); }
+Val EqRest(Val l) { Rule r("EqRest"); if (look() == "chkEqual") { Token op = toks[pos]; match("chkEqual"); Val x = RelExpr(); return EqRest(binaryOp(op, l, x)); } return l; }
 
 // RelExpr → AddExpr RelRest      RelRest → RelOp AddExpr RelRest | ε      RelOp → < | > | <= | >=
-void RelExpr() { Rule r("RelExpr"); AddExpr(); RelRest(); }
-void RelRest() { Rule r("RelRest"); if (isOneOf(look(), {"<",">","<=",">="})) { RelOp(); AddExpr(); RelRest(); } }
+Val RelExpr() { Rule r("RelExpr"); Val v = AddExpr(); return RelRest(v); }
+Val RelRest(Val l) { Rule r("RelRest"); if (isOneOf(look(), {"<",">","<=",">="})) { Token op = toks[pos]; RelOp(); Val x = AddExpr(); return RelRest(binaryOp(op, l, x)); } return l; }
 void RelOp()   { Rule r("RelOp"); match(look()); }
 
 // AddExpr → MulExpr AddRest      AddRest → AddOp MulExpr AddRest | ε      AddOp → + | -
-void AddExpr() { Rule r("AddExpr"); MulExpr(); AddRest(); }
-void AddRest() { Rule r("AddRest"); if (look() == "+" || look() == "-") { AddOp(); MulExpr(); AddRest(); } }
+Val AddExpr() { Rule r("AddExpr"); Val v = MulExpr(); return AddRest(v); }
+Val AddRest(Val l) { Rule r("AddRest"); if (look() == "+" || look() == "-") { Token op = toks[pos]; AddOp(); Val x = MulExpr(); return AddRest(binaryOp(op, l, x)); } return l; }
 void AddOp()   { Rule r("AddOp"); match(look()); }
 
 // MulExpr → Unary MulRest        MulRest → MulOp Unary MulRest | ε        MulOp → * | / | %
-void MulExpr() { Rule r("MulExpr"); Unary(); MulRest(); }
-void MulRest() { Rule r("MulRest"); if (isOneOf(look(), {"*","/","%"})) { MulOp(); Unary(); MulRest(); } }
+Val MulExpr() { Rule r("MulExpr"); Val v = Unary(); return MulRest(v); }
+Val MulRest(Val l) { Rule r("MulRest"); if (isOneOf(look(), {"*","/","%"})) { Token op = toks[pos]; MulOp(); Val x = Unary(); return MulRest(binaryOp(op, l, x)); } return l; }
 void MulOp()   { Rule r("MulOp"); match(look()); }
 
 // Unary → not Unary | - Unary | ~ Unary | Primary
-void Unary() {
+Val Unary() {
     Rule r("Unary");
-    if (isOneOf(look(), {"not","-","~"})) { match(look()); Unary(); }
-    else Primary();
+    if (isOneOf(look(), {"not","-","~"})) { Token op = toks[pos]; match(look()); Val v = Unary(); return unaryOp(op, v); }
+    return Primary();
 }
 
 // Primary → NUMBER | DOTTEDNUMBER | WORD | CHAR | true | false | Null | ID PrimaryTail | ( ParenBody
-void Primary() {
+Val Primary() {
     Rule r("Primary");
     string t = look();
-    if (isOneOf(t, {"NUMBER","DOTTEDNUMBER","WORD","CHAR","true","false","Null"})) match(t);
-    else if (t == "ID") { match("ID"); PrimaryTail(); }
-    else if (t == "(") { match("("); ParenBody(); }
-    else fail("an expression");
+    Token tk = toks[pos];
+    if (isOneOf(t, {"NUMBER","DOTTEDNUMBER","WORD","CHAR","true","false","Null"})) { match(t); return literalVal(tk, t); }
+    if (t == "ID") { match("ID"); return PrimaryTail(tk); }
+    if (t == "(")  { match("("); return ParenBody(); }
+    fail("an expression");
 }
 
 // PrimaryTail → ( Args ) | Access          (a function call, or array / struct access)
-void PrimaryTail() {
+Val PrimaryTail(const Token& id) {
     Rule r("PrimaryTail");
-    if (look() == "(") { match("("); Args(); match(")"); }
-    else Access();
+    if (look() == "(") { match("("); vector<Val> a; Args(a); match(")"); return {callCheck(id, a), ""}; }
+    return {Access(variableType(id)), ""};
 }
 
 // ParenBody → ) | Expr ArgsTail )          ( )  empty list,  ( e )  grouping,  ( e, e )  list
-void ParenBody() {
+Val ParenBody() {
     Rule r("ParenBody");
-    if (look() == ")") match(")");
-    else { Expr(); ArgsTail(); match(")"); }
+    DataType list = T("list");
+    if (look() == ")") { match(")"); return {list, ""}; }
+    Val first = Expr();
+    vector<Val> rest;
+    ArgsTail(rest);
+    match(")");
+    if (rest.empty()) return first;
+    list.args.push_back(first.t);
+    for (const Val& v : rest) list.args.push_back(v.t);
+    return {list, ""};
 }
 
 // ================================================================ driver
@@ -532,8 +683,7 @@ bool parseProgram(const vector<Token>& tokens) {
     toks = tokens; pos = 0; depth = 0;
     sym.clear();
     syntaxErrors.clear();
-    parseTree.clear();
-    openNodes.clear();
+    resetSemantic();
     for (const Token& t : toks) sym.push_back(symbolOf(t));
     try {
         Program();
@@ -565,10 +715,15 @@ void analyze(const string& source) {
     }
     cout << "\nParse tree:\n";
     bool syntaxOk = parseProgram(tokens);
-    // static semantic analysis needs a correct tree, so it runs only after a clean parse
-    if (syntaxOk && !lexErrors) semanticCheck(parseTree);
-    if (lexErrors)
-        cout << "\n errrors in program \n";
+
+    // Static semantic analysis: the checks ran while the parser was parsing; here they are reported.
+    cout << "\n========== STATIC SEMANTIC ANALYSIS ==========\n";
+    size_t semanticCount = semanticReport(syntaxOk && !lexErrors);
+
+    size_t total = lexer.errors().size() + syntaxErrors.size() + semanticCount;
+    cout << "\n========== FINAL RESULT ==========\n"
+         << (total ? "Compilation Failed!" : "Compilation Successful!") << "\n"
+         << "Total errors: " << total << "\n";
 }
 
 const char* DEMO_OK =
